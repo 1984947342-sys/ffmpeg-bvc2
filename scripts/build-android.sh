@@ -12,7 +12,7 @@ SRC="${1:?用法: build-android.sh <源目录> <输出目录>}"
 DEST="${2:?用法: build-android.sh <源目录> <输出目录>}"
 API="${API:-24}"
 
-# runner 上 NDK 路径变量名有几种可能，逐个探测
+# NDK 路径探测
 if [ -z "${ANDROID_NDK_LATEST_HOME:-}" ]; then
     for c in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK:-}" \
              "$ANDROID_SDK_ROOT/ndk-bundle" "$ANDROID_HOME/ndk-bundle"; do
@@ -43,8 +43,39 @@ echo "NDK: $ANDROID_NDK_LATEST_HOME"
 echo "CC : $CC_BIN"
 echo "API: $API"
 
+# ── 造交叉编译前缀 shim ──
+# x264 的 configure 不认 --cc，只会拼 "${cross_prefix}${host}-gcc"。
+# NDK 里没有这个文件名（实际叫 aarch64-linux-android24-clang），
+# 所以用符号链接伪造出它期望的名字。这是 NDK 交叉编译 x264 的标准做法。
+SHIM="$DEST-toolchain-shim"
+mkdir -p "$SHIM"
+ln -sf "$TOOLCHAIN/bin/llvm-ar"      "$SHIM/aarch64-linux-android-ar"
+ln -sf "$TOOLCHAIN/bin/llvm-ranlib"  "$SHIM/aarch64-linux-android-ranlib"
+ln -sf "$TOOLCHAIN/bin/llvm-strip"   "$SHIM/aarch64-linux-android-strip"
+ln -sf "$TOOLCHAIN/bin/llvm-nm"      "$SHIM/aarch64-linux-android-nm"
+ln -sf "$TOOLCHAIN/bin/llvm-objcopy" "$SHIM/aarch64-linux-android-objcopy"
+ln -sf "$CC_BIN"                     "$SHIM/aarch64-linux-android-gcc"
+ln -sf "$CXX_BIN"                    "$SHIM/aarch64-linux-android-g++"
+
+echo "=== shim 内容 ==="
+ls -la "$SHIM"
+
+# 验证 shim 编译器可用
+PROBE_C="/tmp/probe_$$.c"
+PROBE_ERR="/tmp/probe_err_$$"
+PROBE_BIN="/tmp/probe_$$"
+printf 'int main(void){return 0;}\n' > "$PROBE_C"
+if "$SHIM/aarch64-linux-android-gcc" --sysroot="$TOOLCHAIN/sysroot" "$PROBE_C" -o "$PROBE_BIN" 2>"$PROBE_ERR"; then
+    echo "shim 编译器: 可用"
+    file "$PROBE_BIN" || true
+else
+    echo "错误: shim 编译器不可用:" >&2
+    cat "$PROBE_ERR" >&2
+    exit 1
+fi
+rm -f "$PROBE_C" "$PROBE_ERR" "$PROBE_BIN" || true
+
 # ── 1. 交叉编译 libx264（静态、arm64）──
-# 没有 x264 只能解码不能编码，无法转码成通用 mp4
 X264_PREFIX="$DEST-x264"
 if [ ! -f "$X264_PREFIX/lib/libx264.a" ]; then
     echo "==> 编译 libx264 (arm64)"
@@ -54,17 +85,20 @@ if [ ! -f "$X264_PREFIX/lib/libx264.a" ]; then
     fi
     (
         cd "$X264_SRC"
+        # x264 交叉编译要点:
+        #   --cross-prefix  shim 前缀（拼出 aarch64-linux-android-gcc）
+        #   --extra-cflags  显式 -target + sysroot，shim 的 clang 需知道目标
+        # 注意: --disable-shared 不是 x264 的选项，传了会报"未知选项"
         ./configure \
             --host=aarch64-linux-android \
-            --cross-prefix="$TOOLCHAIN/bin/llvm-" \
+            --cross-prefix="$SHIM/aarch64-linux-android-" \
             --prefix="$X264_PREFIX" \
             --enable-static \
-            --disable-shared \
             --disable-cli \
             --disable-opencl \
             --disable-asm \
-            --extra-cflags="-target aarch64-linux-android$API -O2 -fPIC" \
-            --extra-ldflags="-target aarch64-linux-android$API"
+            --extra-cflags="-target aarch64-linux-android$API --sysroot=$TOOLCHAIN/sysroot -O2 -fPIC" \
+            --extra-ldflags="-target aarch64-linux-android$API --sysroot=$TOOLCHAIN/sysroot"
         make -j"$(nproc)"
         make install
     )
@@ -76,6 +110,8 @@ fi
     echo "错误: libx264 交叉编译失败" >&2
     exit 1
 }
+echo "libx264 产物检查:"
+file "$X264_PREFIX/lib/libx264.a" || true
 
 # ── 2. 配置并编译 ffmpeg ──
 cd "$SRC"
@@ -137,8 +173,7 @@ make -j"$(nproc)"
 make install
 
 # ── 3. 产物自检 ──
-# 注意: Android aarch64 二进制在 x86_64 runner 上无法执行，
-# 所以只能用静态检查，不能跑 ./ffmpeg -decoders
+# Android aarch64 二进制在 x86_64 runner 上无法执行，只能静态检查
 echo "=== 产物检查 ==="
 BIN="$DEST/bin/ffmpeg"
 [ -f "$BIN" ] || { echo "错误: 没有生成 $BIN" >&2; exit 1; }
