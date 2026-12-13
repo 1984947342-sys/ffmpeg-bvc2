@@ -240,9 +240,54 @@ jobs:
             ${{ runner.temp }}/ffmpeg-bvc2-win64-*.tar.xz
           retention-days: 30
 
+
+  build-android:
+    name: Android arm64
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # NDK 由 runner 预装，路径在 $ANDROID_NDK_LATEST_HOME，无需额外安装。
+      - name: Show NDK
+        run: |
+          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
+          ls -d "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/*/ || true
+
+      # 与其它 job 一样各自 prepare：artifact 往返会丢 mode 位。
+      - name: Prepare sources
+        env:
+          UPSTREAM_COMMIT_OVERRIDE: ${{ needs.verify.outputs.commit }}
+        run: bash scripts/prepare.sh "$RUNNER_TEMP/src"
+
+      # x264 由 build-android.sh 自己交叉编译；此处只装通用工具。
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file yasm nasm pkg-config
+
+      - name: Build
+        run: bash scripts/build-android.sh "$RUNNER_TEMP/src" "$RUNNER_TEMP/dist"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tar -cJf "ffmpeg-bvc2-android-arm64-$GITHUB_SHA.tar.xz" -C dist bin
+          ls -lh ffmpeg-bvc2-android-arm64-*.tar.xz
+          sha256sum ffmpeg-bvc2-android-arm64-*.tar.xz | tee SHA256SUMS-android.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-android-arm64
+          path: |
+            ${{ runner.temp }}/ffmpeg-bvc2-android-arm64-*.tar.xz
+          retention-days: 30
+
   release:
     name: Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
