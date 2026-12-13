@@ -31,12 +31,8 @@ TOOLCHAIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
     exit 1
 }
 
-# NDK 的 "编译器" 分两层:
-#   bin/aarch64-linux-android24-clang  是 shell 包装脚本
-#   bin/clang                          才是真正的 clang driver
-# 包装脚本内部通过 $(dirname $0) 去找同目录的 clang，所以：
-#   一旦把它软链到别处，$0 变了，它就找不到 clang（实测失败）。
-# 解决方式: 直接调用真正的 bin/clang 并显式给 --target + --sysroot。
+# NDK 的 aarch64-linux-androidNN-clang 是 shell 包装脚本，内部用 $(dirname $0)
+# 找同目录的 clang，软链到别处就会失效。所以直接调用真正的 bin/clang。
 REAL_CLANG="$TOOLCHAIN/bin/clang"
 REAL_CLANGXX="$TOOLCHAIN/bin/clang++"
 SYSROOT="$TOOLCHAIN/sysroot"
@@ -52,15 +48,18 @@ echo "clang  : $REAL_CLANG"
 echo "target : $TARGET"
 echo "sysroot: $SYSROOT"
 
-# ── 造 x264 需要的交叉编译前缀（用 wrapper 脚本，不用软链）──
-# x264 的 configure 只会拼 "${cross_prefix}${host}-gcc"，
-# 并且习惯性调用 ${CC}（通过 cross_prefix 得到）。
-# 这里生成真正的 sh 包装脚本，显式带 --target/--sysroot，避免 $0 解析问题。
+# ── 造 x264 / ffmpeg 需要的交叉编译前缀 ──
+# x264 的 configure 会拼 "${cross_prefix}${host}-gcc" 以及
+# "${cross_prefix}${host}-strings"、"-ar"、"-ranlib" 等等，
+# 所以 shim 目录里必须把整套工具都备齐。这里自动扫描 NDK 的 llvm-* 工具，
+# 逐个建 aarch64-linux-android-XXX 的链接，避免再一个个漏。
 SHIM="$DEST-toolchain-shim"
 mkdir -p "$SHIM"
 
+# 编译器用 wrapper 脚本（保留 --target/--sysroot）
 make_wrapper() {
-    _path="$1"; _real="$2"; shift 2
+    _path="$1"
+    _real="$2"
     cat > "$_path" <<WRAPEOF
 #!/bin/sh
 exec "$_real" --target=$TARGET --sysroot=$SYSROOT "\$@"
@@ -72,9 +71,23 @@ make_wrapper "$SHIM/aarch64-linux-android-gcc"   "$REAL_CLANG"
 make_wrapper "$SHIM/aarch64-linux-android-g++"   "$REAL_CLANGXX"
 make_wrapper "$SHIM/aarch64-linux-android-clang" "$REAL_CLANG"
 
-# 其余 binutils 是真正的 ELF，可以直接软链
-for t in ar ranlib strip nm objcopy; do
-    ln -sf "$TOOLCHAIN/bin/llvm-$t" "$SHIM/aarch64-linux-android-$t"
+# binutils 全是真 ELF，直接软链；自动覆盖 NDK 里所有 llvm-<tool>
+for f in "$TOOLCHAIN"/bin/llvm-*; do
+    [ -e "$f" ] || continue
+    name="$(basename "$f")"
+    tool="${name#llvm-}"
+    ln -sf "$f" "$SHIM/aarch64-linux-android-$tool" 2>/dev/null || true
+done
+
+# 显式兜底几个 configure 常用的（防止 NDK 某些版本命名不同）
+for tool in strings ar ranlib strip nm objcopy readelf size ld addr2line as; do
+    if [ ! -e "$SHIM/aarch64-linux-android-$tool" ]; then
+        if [ -x "$TOOLCHAIN/bin/llvm-$tool" ]; then
+            ln -sf "$TOOLCHAIN/bin/llvm-$tool" "$SHIM/aarch64-linux-android-$tool"
+        elif [ -x "$TOOLCHAIN/bin/$tool" ]; then
+            ln -sf "$TOOLCHAIN/bin/$tool" "$SHIM/aarch64-linux-android-$tool"
+        fi
+    fi
 done
 
 echo "=== shim 内容 ==="
@@ -82,7 +95,16 @@ ls -la "$SHIM"
 echo "=== gcc wrapper 内容 ==="
 cat "$SHIM/aarch64-linux-android-gcc"
 
-# 验证 wrapper 编译器可用
+# 关键工具存在性断言
+for tool in gcc strings ar ranlib strip nm; do
+    [ -e "$SHIM/aarch64-linux-android-$tool" ] || {
+        echo "错误: shim 缺少 $tool" >&2
+        exit 1
+    }
+done
+echo "shim 工具齐全"
+
+# 验证编译器可用
 PROBE_C="/tmp/probe_$$.c"
 PROBE_ERR="/tmp/probe_err_$$"
 PROBE_BIN="/tmp/probe_$$"
@@ -107,11 +129,6 @@ if [ ! -f "$X264_PREFIX/lib/libx264.a" ]; then
     fi
     (
         cd "$X264_SRC"
-        # x264 交叉编译要点:
-        #   --cross-prefix 指向 wrapper 目录（拼出 aarch64-linux-android-gcc）
-        #   --host          目标三元组
-        #   --extra-cflags  再兜一层 -target/--sysroot（wrapper 已带，双保险）
-        #   不传 --disable-shared（x264 无此选项）
         ./configure \
             --host=aarch64-linux-android \
             --cross-prefix="$SHIM/aarch64-linux-android-" \
@@ -149,7 +166,7 @@ chmod +x ./configure 2>/dev/null || true
     --enable-cross-compile \
     --cc="$SHIM/aarch64-linux-android-gcc" \
     --cxx="$SHIM/aarch64-linux-android-g++" \
-    --strip="$TOOLCHAIN/bin/llvm-strip" \
+    --strip="$SHIM/aarch64-linux-android-strip" \
     --sysroot="$SYSROOT" \
     --extra-cflags="-O2 -fPIC -I$X264_PREFIX/include" \
     --extra-ldflags="-L$X264_PREFIX/lib" \
@@ -202,16 +219,16 @@ BIN="$DEST/bin/ffmpeg"
 [ -f "$BIN" ] || { echo "错误: 没有生成 $BIN" >&2; exit 1; }
 
 file "$BIN" 2>/dev/null || true
-"$TOOLCHAIN/bin/llvm-readelf" -h "$BIN" 2>/dev/null | grep -E 'Machine|Class' || true
+"$SHIM/aarch64-linux-android-readelf" -h "$BIN" 2>/dev/null | grep -E 'Machine|Class' || true
 
-if strings "$BIN" | grep -qx 'bvc2'; then
+if "$SHIM/aarch64-linux-android-strings" "$BIN" | grep -qx 'bvc2'; then
     echo "bvc2 解码器: 已内置"
 else
     echo "错误: 二进制里找不到 bvc2" >&2
     exit 1
 fi
 
-if strings "$BIN" | grep -qx 'libx264'; then
+if "$SHIM/aarch64-linux-android-strings" "$BIN" | grep -qx 'libx264'; then
     echo "libx264 编码器: 已内置"
 else
     echo "警告: 找不到 libx264，只能解码不能转码" >&2
