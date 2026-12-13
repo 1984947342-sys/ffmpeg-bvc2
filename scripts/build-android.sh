@@ -157,6 +157,39 @@ file "$X264_PREFIX/lib/libx264.a" || true
 cd "$SRC"
 chmod +x ./configure 2>/dev/null || true
 
+# ffmpeg 的 --enable-libx264 走 pkg-config 探测，
+# 必须让 pkg-config 能找到我们刚装的 x264.pc。
+export PKG_CONFIG_PATH="$X264_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+# 交叉编译时 pkg-config 不能去宿主机默认路径瞎找
+export PKG_CONFIG_LIBDIR="$X264_PREFIX/lib/pkgconfig"
+
+echo "=== x264.pc 内容 ==="
+cat "$X264_PREFIX/lib/pkgconfig/x264.pc" || true
+echo "=== pkg-config 探测 ==="
+pkg-config --exists x264 && echo "pkg-config 找到 x264: $(pkg-config --modversion x264)" \
+    || echo "警告: pkg-config 仍未找到 x264，将依赖 --extra-cflags/--extra-ldflags"
+
+# 加固: 若 pkg-config 仍探测不到（常见于 x264.pc 的 prefix 是安装时的临时路径、
+# 或 Libs.private 缺项），直接重写一份限定到我们这个 prefix 的 .pc。
+if ! pkg-config --exists x264 2>/dev/null; then
+    echo "==> 重写 x264.pc 以匹配当前 prefix"
+    cat > "$X264_PREFIX/lib/pkgconfig/x264.pc" <<PCEOF
+prefix=$X264_PREFIX
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: x264
+Description: H.264 (MPEG4 AVC) encoder library
+Version: 164
+Libs: -L\${libdir} -lx264
+Libs.private: -lm -ldl
+Cflags: -I\${includedir}
+PCEOF
+    pkg-config --exists x264 && echo "重写后 pkg-config 找到 x264: $(pkg-config --modversion x264)" \
+        || { echo "错误: pkg-config 仍找不到 x264" >&2; exit 1; }
+fi
+
 ./configure \
     --prefix="$DEST" \
     --extra-version=bvc2-android \
@@ -168,8 +201,10 @@ chmod +x ./configure 2>/dev/null || true
     --cxx="$SHIM/aarch64-linux-android-g++" \
     --strip="$SHIM/aarch64-linux-android-strip" \
     --sysroot="$SYSROOT" \
+    --pkg-config-flags=--static \
     --extra-cflags="-O2 -fPIC -I$X264_PREFIX/include" \
     --extra-ldflags="-L$X264_PREFIX/lib" \
+    --extra-libs="-lm" \
     --enable-static \
     --disable-shared \
     --disable-doc \
