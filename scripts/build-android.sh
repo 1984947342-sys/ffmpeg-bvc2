@@ -31,41 +31,63 @@ TOOLCHAIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64"
     exit 1
 }
 
-CC_BIN="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
-CXX_BIN="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
-[ -x "$CC_BIN" ] || {
-    echo "错误: 找不到编译器 $CC_BIN" >&2
-    ls "$TOOLCHAIN/bin" | grep -E 'aarch64.*clang$' | head -20 >&2 || true
-    exit 1
-}
+# NDK 的 "编译器" 分两层:
+#   bin/aarch64-linux-android24-clang  是 shell 包装脚本
+#   bin/clang                          才是真正的 clang driver
+# 包装脚本内部通过 $(dirname $0) 去找同目录的 clang，所以：
+#   一旦把它软链到别处，$0 变了，它就找不到 clang（实测失败）。
+# 解决方式: 直接调用真正的 bin/clang 并显式给 --target + --sysroot。
+REAL_CLANG="$TOOLCHAIN/bin/clang"
+REAL_CLANGXX="$TOOLCHAIN/bin/clang++"
+SYSROOT="$TOOLCHAIN/sysroot"
+TARGET="aarch64-linux-android$API"
 
-echo "NDK: $ANDROID_NDK_LATEST_HOME"
-echo "CC : $CC_BIN"
-echo "API: $API"
+for f in "$REAL_CLANG" "$REAL_CLANGXX"; do
+    [ -x "$f" ] || { echo "错误: 找不到 $f" >&2; ls "$TOOLCHAIN/bin" | head -30 >&2; exit 1; }
+done
+[ -d "$SYSROOT" ] || { echo "错误: 找不到 sysroot $SYSROOT" >&2; exit 1; }
 
-# ── 造交叉编译前缀 shim ──
-# x264 的 configure 不认 --cc，只会拼 "${cross_prefix}${host}-gcc"。
-# NDK 里没有这个文件名（实际叫 aarch64-linux-android24-clang），
-# 所以用符号链接伪造出它期望的名字。这是 NDK 交叉编译 x264 的标准做法。
+echo "NDK    : $ANDROID_NDK_LATEST_HOME"
+echo "clang  : $REAL_CLANG"
+echo "target : $TARGET"
+echo "sysroot: $SYSROOT"
+
+# ── 造 x264 需要的交叉编译前缀（用 wrapper 脚本，不用软链）──
+# x264 的 configure 只会拼 "${cross_prefix}${host}-gcc"，
+# 并且习惯性调用 ${CC}（通过 cross_prefix 得到）。
+# 这里生成真正的 sh 包装脚本，显式带 --target/--sysroot，避免 $0 解析问题。
 SHIM="$DEST-toolchain-shim"
 mkdir -p "$SHIM"
-ln -sf "$TOOLCHAIN/bin/llvm-ar"      "$SHIM/aarch64-linux-android-ar"
-ln -sf "$TOOLCHAIN/bin/llvm-ranlib"  "$SHIM/aarch64-linux-android-ranlib"
-ln -sf "$TOOLCHAIN/bin/llvm-strip"   "$SHIM/aarch64-linux-android-strip"
-ln -sf "$TOOLCHAIN/bin/llvm-nm"      "$SHIM/aarch64-linux-android-nm"
-ln -sf "$TOOLCHAIN/bin/llvm-objcopy" "$SHIM/aarch64-linux-android-objcopy"
-ln -sf "$CC_BIN"                     "$SHIM/aarch64-linux-android-gcc"
-ln -sf "$CXX_BIN"                    "$SHIM/aarch64-linux-android-g++"
+
+make_wrapper() {
+    _path="$1"; _real="$2"; shift 2
+    cat > "$_path" <<WRAPEOF
+#!/bin/sh
+exec "$_real" --target=$TARGET --sysroot=$SYSROOT "\$@"
+WRAPEOF
+    chmod +x "$_path"
+}
+
+make_wrapper "$SHIM/aarch64-linux-android-gcc"   "$REAL_CLANG"
+make_wrapper "$SHIM/aarch64-linux-android-g++"   "$REAL_CLANGXX"
+make_wrapper "$SHIM/aarch64-linux-android-clang" "$REAL_CLANG"
+
+# 其余 binutils 是真正的 ELF，可以直接软链
+for t in ar ranlib strip nm objcopy; do
+    ln -sf "$TOOLCHAIN/bin/llvm-$t" "$SHIM/aarch64-linux-android-$t"
+done
 
 echo "=== shim 内容 ==="
 ls -la "$SHIM"
+echo "=== gcc wrapper 内容 ==="
+cat "$SHIM/aarch64-linux-android-gcc"
 
-# 验证 shim 编译器可用
+# 验证 wrapper 编译器可用
 PROBE_C="/tmp/probe_$$.c"
 PROBE_ERR="/tmp/probe_err_$$"
 PROBE_BIN="/tmp/probe_$$"
 printf 'int main(void){return 0;}\n' > "$PROBE_C"
-if "$SHIM/aarch64-linux-android-gcc" --sysroot="$TOOLCHAIN/sysroot" "$PROBE_C" -o "$PROBE_BIN" 2>"$PROBE_ERR"; then
+if "$SHIM/aarch64-linux-android-gcc" "$PROBE_C" -o "$PROBE_BIN" 2>"$PROBE_ERR"; then
     echo "shim 编译器: 可用"
     file "$PROBE_BIN" || true
 else
@@ -86,9 +108,10 @@ if [ ! -f "$X264_PREFIX/lib/libx264.a" ]; then
     (
         cd "$X264_SRC"
         # x264 交叉编译要点:
-        #   --cross-prefix  shim 前缀（拼出 aarch64-linux-android-gcc）
-        #   --extra-cflags  显式 -target + sysroot，shim 的 clang 需知道目标
-        # 注意: --disable-shared 不是 x264 的选项，传了会报"未知选项"
+        #   --cross-prefix 指向 wrapper 目录（拼出 aarch64-linux-android-gcc）
+        #   --host          目标三元组
+        #   --extra-cflags  再兜一层 -target/--sysroot（wrapper 已带，双保险）
+        #   不传 --disable-shared（x264 无此选项）
         ./configure \
             --host=aarch64-linux-android \
             --cross-prefix="$SHIM/aarch64-linux-android-" \
@@ -97,8 +120,8 @@ if [ ! -f "$X264_PREFIX/lib/libx264.a" ]; then
             --disable-cli \
             --disable-opencl \
             --disable-asm \
-            --extra-cflags="-target aarch64-linux-android$API --sysroot=$TOOLCHAIN/sysroot -O2 -fPIC" \
-            --extra-ldflags="-target aarch64-linux-android$API --sysroot=$TOOLCHAIN/sysroot"
+            --extra-cflags="-target $TARGET --sysroot=$SYSROOT -O2 -fPIC" \
+            --extra-ldflags="-target $TARGET --sysroot=$SYSROOT"
         make -j"$(nproc)"
         make install
     )
@@ -124,10 +147,10 @@ chmod +x ./configure 2>/dev/null || true
     --arch=aarch64 \
     --cpu=armv8-a \
     --enable-cross-compile \
-    --cc="$CC_BIN" \
-    --cxx="$CXX_BIN" \
+    --cc="$SHIM/aarch64-linux-android-gcc" \
+    --cxx="$SHIM/aarch64-linux-android-g++" \
     --strip="$TOOLCHAIN/bin/llvm-strip" \
-    --sysroot="$TOOLCHAIN/sysroot" \
+    --sysroot="$SYSROOT" \
     --extra-cflags="-O2 -fPIC -I$X264_PREFIX/include" \
     --extra-ldflags="-L$X264_PREFIX/lib" \
     --enable-static \
